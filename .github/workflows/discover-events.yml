@@ -1,0 +1,80 @@
+name: Refresh events, news and opportunities
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: discover-events
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: automation
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: automation/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run tests
+        run: python -m unittest test_discovery -v
+
+      - name: Discover events
+        id: events
+        continue-on-error: true
+        run: python discover_events.py
+
+      - name: Collect news
+        id: news
+        continue-on-error: true
+        run: python discover_news.py
+
+      - name: Collect USAJOBS opportunities
+        id: jobs
+        continue-on-error: true
+        env:
+          USAJOBS_API_KEY: ${{ secrets.USAJOBS_API_KEY }}
+          USAJOBS_EMAIL: ${{ secrets.USAJOBS_EMAIL }}
+        run: python discover_opportunities.py
+
+      - name: Check generated files are valid JSON
+        run: |
+          python -c "import json; d=json.load(open('../client/src/data/generatedEvents.json')); assert d['schema_version']==1 and isinstance(d['events'], list); print(len(d['events']), 'events')"
+          python -c "import json; d=json.load(open('../client/src/data/generatedNews.json')); assert d['schema_version']==1 and isinstance(d['items'], list); print(len(d['items']), 'headlines')"
+          python -c "import json; d=json.load(open('../client/src/data/generatedOpportunities.json')); assert d['schema_version']==1 and isinstance(d['items'], list); print(len(d['items']), 'opportunities')"
+
+      - name: Commit if changed
+        working-directory: .
+        run: |
+          FILES="client/src/data/generatedEvents.json client/src/data/generatedNews.json client/src/data/generatedOpportunities.json"
+          git add $FILES
+          if git diff --cached --quiet; then
+            echo "No changes."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore(data): refresh events, news and opportunities"
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
+      - name: Report source failures
+        if: steps.events.outcome == 'failure' || steps.news.outcome == 'failure' || steps.jobs.outcome == 'failure'
+        run: |
+          echo "::warning::events=${{ steps.events.outcome }} news=${{ steps.news.outcome }} jobs=${{ steps.jobs.outcome }}"
+          exit 1
